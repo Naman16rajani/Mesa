@@ -1,0 +1,48 @@
+@import url("https://fonts.googleapis.com/css2?family=Syne:wght@700;800&family=DM+Sans:wght@400;500;600;700&display=swap");
+@import "tailwindcss";
+
+@theme {
+  /* Ground — warm cream, not clinical white */
+  --color-cream:       oklch(0.975 0.012 65);
+  --color-cream-dark:  oklch(0.932 0.018 60);
+
+  /* Ink — warm brown-gray (h:55) instead of cool blue-gray (h:250) */
+  --color-ink:         oklch(0.15 0.015 55);
+  --color-ink-muted:   oklch(0.40 0.012 55);
+  --color-ink-faint:   oklch(0.60 0.010 55);
+
+  /* Primary accent — violet (utility names stay teal-* for minimal TSX churn) */
+  --color-teal-50:     oklch(0.98 0.018 292);
+  --color-teal-100:    oklch(0.95 0.042 292);
+  --color-teal-200:    oklch(0.90 0.075 292);
+  --color-teal-500:    oklch(0.58 0.17 292);
+  --color-teal-600:    oklch(0.50 0.20 292);
+  --color-teal-700:    oklch(0.44 0.19 292);
+  --color-teal-800:    oklch(0.36 0.16 292);
+
+  /* Gold — richer amber (h:50), higher chroma */
+  --color-gold-100:    oklch(0.96 0.04 50);
+  --color-gold-400:    oklch(0.78 0.14 50);
+  --color-gold-500:    oklch(0.72 0.18 50);
+  --color-gold-600:    oklch(0.62 0.17 50);
+
+  /* Semantic */
+  --color-success:     oklch(0.50 0.12 150);
+  --color-error:       oklch(0.52 0.18 25);
+
+  /* Primary CTA — deep violet (class name remains rust) */
+  --color-rust:        oklch(0.48 0.22 292);
+  --color-rust-light:  oklch(0.94 0.04 292);
+
+  /* Focus / secondary accent — muted violet */
+  --color-sage:        oklch(0.52 0.16 292);
+  --color-sage-light:  oklch(0.94 0.035 292);
+
+  --font-display: "Syne", system-ui, sans-serif;
+  --font-body:    "DM Sans", system-ui, sans-serif;
+}
+
+body {
+  font-family: var(--font-body);
+  font-size: 18px;
+}

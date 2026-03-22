@@ -1,0 +1,22 @@
+generator client {
+  provider             = "prisma-client-py"
+  interface            = "asyncio"
+  recursive_type_depth = 5
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model PipelineRun {
+  runId       String   @id @map("run_id")
+  createdAt   DateTime @default(now()) @map("created_at")
+  url         String
+  companyName String?  @map("company_name")
+  tokensUsed  Int      @default(0) @map("tokens_used")
+  status      String   @default("running")
+  output      Json     @default("{}")
+
+  @@map("pipeline_runs")
+}

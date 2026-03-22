@@ -1,0 +1,5 @@
+{
+  "name": "mesa-backend-prisma",
+  "private": true,
+  "description": "Prisma schema lives in prisma/. Use Python tooling: uv run prisma generate | uv run prisma db push"
+}

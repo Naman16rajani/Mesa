@@ -1,0 +1,831 @@
+"""Async research sub-step functions for Agent 0.
+
+Architecture:
+- External API calls use asyncio.wait_for with generous timeouts (base + 120s vs prior defaults)
+- tavily_search, firecrawl_scrape, aeo_check run concurrently via asyncio.gather()
+- extract_competitors runs sequentially after gather (needs Tavily results)
+- Progress events are published to a per-run asyncio.Queue for SSE streaming
+- AEO check calls GPT-4o and Gemini-2.5-pro concurrently (NOT via Router — both models needed)
+- On timeout, returns partial results with a note rather than failing entirely
+
+Usage:
+    output = await run_research("https://example.com", run_id="abc123")
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import re
+
+from agents.agent_0_research.progress import get_queue
+from agents.agent_0_research.prompts import (
+    AEO_BLIND_PROMPTS,
+    CATEGORY_FROM_CONTENT_PROMPT,
+    COMPETITOR_EXTRACTION_PROMPTS,
+    RESEARCH_SYNTHESIS_PROMPT,
+)
+from agents.agent_0_research.schemas import ResearchOutput
+from json_llm import parse_llm_json
+
+logger = logging.getLogger(__name__)
+
+_COMMON_TLDS_RE = r"\.(com|io|ai|co|net|org|app|dev|tech|so|me|us|xyz|gg|ly|to)$"
+
+# Common vanity prefixes in domains (e.g. joinblossomhealth.com, getnotion.com)
+_VANITY_PREFIXES_RE = r"^(join|get|try|use|go|meet|hello|hey|my|the|visit|app)"
+
+
+def _extract_bare_domain(url: str) -> str:
+    """Extract bare domain from a URL, stripping protocol, www, and path.
+
+    Example: "https://www.acme.com/about" -> "acme.com"
+    """
+    url = re.sub(r"^https?://", "", url)
+    url = re.sub(r"^www\.", "", url)
+    return url.split("/")[0]
+
+
+_TLD_CATEGORY_MAP = {
+    ".edu": "higher education university",
+    ".gov": "government agency or public institution",
+    ".org": "nonprofit organization",
+    ".mil": "military organization",
+}
+
+
+def _infer_category_from_url(url: str) -> str:
+    """Infer a rough category from domain TLD when LLM classification fails."""
+    domain = _extract_bare_domain(url).lower()
+    for tld, cat in _TLD_CATEGORY_MAP.items():
+        if domain.endswith(tld):
+            return cat
+    return "general business"
+
+
+_INSTITUTIONAL_KEYWORDS = (
+    "university", "college", "school", "education", "academic",
+    "hospital", "health system", "medical center", "clinic",
+    "government", "agency", "public institution", "municipality", "city of", "county",
+    "nonprofit", "non-profit", "foundation", "charity", "ngo",
+    "military", "church", "museum", "library",
+)
+
+
+def _exclude_subject_from_competitors(competitors: list[dict], company_name: str) -> list[dict]:
+    """Remove the analyzed company if the model listed it as a competitor or peer."""
+    if not company_name:
+        return competitors
+    target = company_name.strip().lower()
+    out: list[dict] = []
+    for c in competitors:
+        name = (c.get("name") or "").strip()
+        if not name:
+            continue
+        if name.lower() == target:
+            logger.info("excluded subject company from competitor list | name=%r", name)
+            continue
+        out.append(c)
+    return out
+
+
+def _classify_entity_type(category: str) -> str:
+    """Classify whether the entity is commercial or institutional.
+
+    Returns "institutional" for universities, hospitals, government, nonprofits, etc.
+    Returns "commercial" for products, services, SaaS, platforms, etc.
+    """
+    cat_lower = category.lower()
+    for kw in _INSTITUTIONAL_KEYWORDS:
+        if kw in cat_lower:
+            return "institutional"
+    return "commercial"
+
+
+def _extract_company_name(url: str) -> str:
+    """Extract a clean company name from a URL.
+
+    Strips protocol, www prefix, path, and common TLDs.
+    Example: "https://www.acme.com/about" -> "acme"
+    """
+    domain = _extract_bare_domain(url)
+    name = re.sub(_COMMON_TLDS_RE, "", domain, flags=re.IGNORECASE)
+    return name.capitalize()
+
+
+async def _extract_company_name_from_content(site_content: str, url: str, fallback_name: str) -> tuple[str, int]:
+    """Extract the real company name from scraped page content using a fast LLM call.
+
+    Handles cases where the domain doesn't match the company name
+    (e.g. joinblossomhealth.com -> "Blossom Health").
+
+    Falls back to the regex-based name on any failure.
+    """
+    if not site_content or site_content.startswith("[Firecrawl"):
+        return fallback_name, 0
+
+    # Use first 1500 chars — company name is almost always near the top
+    excerpt = site_content[:1500]
+    try:
+        from llm import acompletion
+        response, toks = await acompletion(
+            messages=[{"role": "user", "content": (
+                f"What is the official organization or product name for the website {url}?\n\n"
+                f"Page content:\n{excerpt}\n\n"
+                "Reply with ONLY the full official name, nothing else. "
+                "Use proper capitalization. Return the real name, NOT the domain.\n\n"
+                "Examples:\n"
+                "- csueastbay.edu → California State University, East Bay\n"
+                "- kaiserpermanente.org → Kaiser Permanente\n"
+                "- homedepot.com → The Home Depot\n"
+                "- joinblossomhealth.com → Blossom Health\n"
+                "- mit.edu → Massachusetts Institute of Technology"
+            )}],
+            temperature=0,
+            max_tokens=50,
+        )
+        name = (response.choices[0].message.content or "").strip().strip('"').strip("'")
+        # Sanity check: reject empty, too long, or multi-sentence responses
+        if name and len(name) <= 60 and "\n" not in name:
+            return name, toks
+    except Exception as exc:
+        logger.warning("_extract_company_name_from_content failed: %r", exc)
+    return fallback_name, 0
+
+
+async def tavily_search(
+    company_name: str,
+    company_url: str,
+    queue: asyncio.Queue,
+    feedback: str | None = None,
+    category: str | None = None,
+) -> tuple[list[dict], list[dict]]:
+    """Search for press coverage and competitor information using Tavily.
+
+    Runs three concurrent searches:
+    1. Major tech/business outlet coverage (include_domains for top publications)
+    2. General third-party coverage (exclude company's own domain)
+    3. Competitor discovery search (max_results=8)
+
+    All searches exclude the company's own site — we already get site content
+    from Firecrawl. Press search targets real journalism, not product pages.
+
+    Args:
+        company_name: Clean company name for search queries.
+        company_url: Company URL for targeted search.
+        queue: Progress event queue for SSE streaming.
+        feedback: Optional user feedback to refine search queries (reject case).
+
+    Returns:
+        Tuple of (press_results, competitor_raw_results) — each a list of Tavily result dicts.
+    """
+    from tavily import AsyncTavilyClient  # type: ignore[import]
+
+    await queue.put({"step": "tavily", "status": "running", "detail": "Searching news and competitors"})
+
+    client = AsyncTavilyClient(api_key=os.environ.get("TAVILY_API_KEY", ""))
+
+    feedback_suffix = f" {feedback}" if feedback else ""
+
+    bare_domain = _extract_bare_domain(company_url)
+
+    # Major tech/business publications for high-quality press coverage
+    _NEWS_DOMAINS = [
+        "techcrunch.com", "wired.com", "theverge.com", "arstechnica.com",
+        "forbes.com", "bloomberg.com", "reuters.com", "wsj.com",
+        "venturebeat.com", "thenextweb.com", "zdnet.com", "cnet.com",
+        "businessinsider.com", "cnbc.com", "nytimes.com", "ft.com",
+        "producthunt.com", "crunchbase.com", "sifted.eu", "protocol.com",
+    ]
+
+    # Two competitor searches: company-specific + category-specific (for generic names)
+    competitor_query_company = f"\"{company_name}\" {bare_domain} competitors alternatives{feedback_suffix}"
+    competitor_query_category = f"best {category} apps platforms competitors comparison{feedback_suffix}" if category else None
+
+    try:
+        # Include the domain in queries to disambiguate generic names
+        # (e.g. "Linear linear.app" ensures results are about Linear the product,
+        # not "Linear Technology" the semiconductor company)
+        # Search 1: Coverage from major publications
+        press_major_task = asyncio.wait_for(
+            client.search(
+                f"\"{company_name}\" {bare_domain} funding launch product announcement",
+                include_domains=_NEWS_DOMAINS,
+                max_results=5,
+            ),
+            timeout=145.0,
+        )
+        # Search 2: General third-party coverage (broader net)
+        press_general_task = asyncio.wait_for(
+            client.search(
+                f"\"{company_name}\" {bare_domain} review analysis funding OR launch OR raised{feedback_suffix}",
+                exclude_domains=[bare_domain],
+                max_results=5,
+            ),
+            timeout=145.0,
+        )
+        competitor_company_task = asyncio.wait_for(
+            client.search(competitor_query_company, max_results=8),
+            timeout=145.0,
+        )
+
+        tasks = [press_major_task, press_general_task, competitor_company_task]
+
+        # Category-based competitor search for better disambiguation
+        if competitor_query_category:
+            competitor_category_task = asyncio.wait_for(
+                client.search(competitor_query_category, max_results=8),
+                timeout=145.0,
+            )
+            tasks.append(competitor_category_task)
+
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+
+        press_major_resp = results[0]
+        press_general_resp = results[1]
+        competitor_company_resp = results[2]
+        competitor_category_resp = results[3] if len(results) > 3 else None
+
+        press_results: list[dict] = []
+        for resp in (press_major_resp, press_general_resp):
+            if isinstance(resp, Exception):
+                continue
+            press_results.extend(resp.get("results", []) if isinstance(resp, dict) else [])
+
+        if not press_results and isinstance(press_major_resp, Exception) and isinstance(press_general_resp, Exception):
+            press_results = [{"title": f"Tavily press search failed: {press_major_resp}", "url": "", "content": ""}]
+
+        # Merge both competitor searches, deduplicating by URL
+        competitor_results: list[dict] = []
+        seen_urls: set[str] = set()
+        for resp in (competitor_company_resp, competitor_category_resp):
+            if resp is None or isinstance(resp, Exception):
+                continue
+            for r in (resp.get("results", []) if isinstance(resp, dict) else []):
+                url = r.get("url", "")
+                if url not in seen_urls:
+                    seen_urls.add(url)
+                    competitor_results.append(r)
+
+    except asyncio.TimeoutError:
+        press_results = [{"title": "Tavily search timed out", "url": "", "content": ""}]
+        competitor_results = []
+
+    await queue.put({
+        "step": "tavily",
+        "status": "done",
+        "detail": f"{len(press_results)} press results, {len(competitor_results)} competitor results",
+    })
+
+    logger.info(
+        "tavily_search complete | company_url=%s | press_count=%s | competitor_count=%s | "
+        "press_results=%s | competitor_results=%s",
+        company_url,
+        len(press_results),
+        len(competitor_results),
+        json.dumps(press_results, ensure_ascii=False, default=str),
+        json.dumps(competitor_results, ensure_ascii=False, default=str),
+    )
+
+    return press_results, competitor_results
+
+
+async def firecrawl_scrape(url: str, queue: asyncio.Queue) -> str:
+    """Scrape a company website and return markdown content using Firecrawl.
+
+    Falls back to sync FirecrawlApp in thread executor if async variant unavailable.
+
+    Args:
+        url: Company website URL to scrape.
+        queue: Progress event queue for SSE streaming.
+
+    Returns:
+        Markdown string of scraped content, or error note on failure.
+    """
+    await queue.put({"step": "firecrawl", "status": "running", "detail": f"Scraping {url}"})
+
+    try:
+        try:
+            from firecrawl import AsyncFirecrawlApp  # type: ignore[import]
+
+            app = AsyncFirecrawlApp(api_key=os.environ.get("FIRECRAWL_API_KEY", ""))
+            result = await asyncio.wait_for(
+                app.scrape(url, params={"formats": ["markdown"]}),
+                timeout=145.0,
+            )
+        except (ImportError, AttributeError):
+            # Fall back to sync FirecrawlApp in thread executor
+            from firecrawl import FirecrawlApp  # type: ignore[import]
+
+            sync_app = FirecrawlApp(api_key=os.environ.get("FIRECRAWL_API_KEY", ""))
+
+            def _sync_scrape() -> dict:
+                return sync_app.scrape(url, params={"formats": ["markdown"]})
+
+            result = await asyncio.wait_for(
+                asyncio.get_event_loop().run_in_executor(None, _sync_scrape),
+                timeout=145.0,
+            )
+
+        # firecrawl returns dict or ScrapeResponse object
+        if isinstance(result, dict):
+            markdown = result.get("markdown", "") or result.get("content", "")
+        else:
+            markdown = getattr(result, "markdown", "") or getattr(result, "content", "") or ""
+
+        await queue.put({"step": "firecrawl", "status": "done", "detail": f"{len(markdown)} chars scraped"})
+        logger.info(
+            "firecrawl_scrape complete | url=%s | chars=%s | markdown=%s",
+            url,
+            len(markdown),
+            markdown,
+        )
+        return markdown
+
+    except asyncio.TimeoutError:
+        await queue.put({"step": "firecrawl", "status": "timeout", "detail": "Scrape timed out after 145s"})
+        err = f"[Firecrawl scrape timed out for {url}]"
+        logger.warning("firecrawl_scrape timeout | url=%s", url)
+        return err
+    except Exception as exc:
+        await queue.put({"step": "firecrawl", "status": "error", "detail": str(exc)})
+        err = f"[Firecrawl scrape failed: {exc}]"
+        logger.warning("firecrawl_scrape error | url=%s | exc=%r", url, exc)
+        return err
+
+
+async def aeo_check(
+    company_name: str,
+    domain: str,
+    queue: asyncio.Queue,
+    category: str | None = None,
+    entity_type: str = "commercial",
+) -> tuple[float, list[dict], int]:
+    """Check AI Engine Optimization (AEO) score for a company or institution.
+
+    Uses blind prompts — the entity name is NOT in the question. Instead we
+    describe the category and ask each model for recommendations. Then we check
+    whether the entity appears organically in the response and where it ranks.
+
+    Prompt templates are selected based on entity_type (commercial vs institutional).
+    Per-model angle counts are configured in llm_config.aeo_model_angles.
+
+    Score: 0-10 based on mention rate and average position across all queries.
+
+    Args:
+        company_name: Clean entity name.
+        domain: Domain (e.g. "acme.com" or "csueastbay.edu") for detection.
+        queue: Progress event queue for SSE streaming.
+        category: Pre-classified category (from content-based extraction).
+        entity_type: "commercial" or "institutional" — selects prompt templates.
+
+    Returns:
+        Tuple of (composite_score, details_list, total_llm_tokens).
+        details_list: per-model summaries with mention_rate, avg_position, quote.
+    """
+    await queue.put({"step": "aeo", "status": "running", "detail": f"Category: {category} ({entity_type}). Querying models..."})
+
+    from llm import acompletion as _aeo_completion
+    from llm_config import config as _llm_config
+    aeo_model_angles = _llm_config.aeo_model_angles
+
+    name_lower = company_name.lower()
+    name_stem = re.sub(_COMMON_TLDS_RE, "", domain, flags=re.IGNORECASE).lower()
+    domain_lower = domain.lower()
+
+    def _find_mention(text: str) -> tuple[bool, int, str]:
+        """Check if company is mentioned. Returns (mentioned, position, quote).
+
+        Position = which numbered recommendation (1-based). 0 if not in a list.
+        -1 if not mentioned at all.
+        """
+        text_lower = text.lower()
+        # Check for company name or domain mention
+        mentioned = (name_lower in text_lower or name_stem in text_lower or domain_lower in text_lower)
+        if not mentioned:
+            return False, -1, ""
+
+        # Find the position in numbered list (look for "1.", "2.", etc. before first mention)
+        # Split into lines, find which numbered item first mentions the company
+        lines = text.splitlines()
+        position = 0
+        current_num = 0
+        quote = ""
+        for line in lines:
+            # Match numbered items: "1.", "1)", "**1.", "### 1."
+            num_match = re.match(r'^[\s#*]*(\d+)[.):\s]', line)
+            if num_match:
+                current_num = int(num_match.group(1))
+            line_lower = line.lower()
+            if name_lower in line_lower or name_stem in line_lower or domain_lower in line_lower:
+                position = current_num if current_num > 0 else 1
+                quote = line.strip()[:200]
+                break
+
+        return True, position, quote
+
+    blind_prompts = AEO_BLIND_PROMPTS.get(entity_type, AEO_BLIND_PROMPTS["commercial"])
+
+    async def _query(model: str, angle_idx: int) -> tuple[dict, int]:
+        prompt = blind_prompts[angle_idx].format(category=category)
+        try:
+            response, toks = await _aeo_completion(
+                messages=[{"role": "user", "content": prompt}],
+                temperature=0.3,
+                model_override=model,
+            )
+            content = response.choices[0].message.content or ""
+            mentioned, position, quote = _find_mention(content)
+            return {
+                "model": model,
+                "angle": angle_idx + 1,
+                "mentioned": mentioned,
+                "position": position,
+                "quote": quote,
+                "reasoning": content,
+            }, toks
+        except asyncio.TimeoutError:
+            return {"model": model, "angle": angle_idx + 1, "mentioned": False, "position": -1, "quote": "[timeout]", "reasoning": "[timeout]"}, 0
+        except Exception as exc:
+            return {"model": model, "angle": angle_idx + 1, "mentioned": False, "position": -1, "quote": f"[error: {exc}]", "reasoning": str(exc)}, 0
+
+    tasks = [
+        _query(model, angle)
+        for model, max_angles in aeo_model_angles
+        for angle in range(min(max_angles, len(blind_prompts)))
+    ]
+    results = await asyncio.gather(*tasks, return_exceptions=True)
+
+    details: list[dict] = []
+    aeo_llm_tokens = 0
+    for r in results:
+        if isinstance(r, Exception):
+            details.append({"model": "unknown", "angle": 0, "mentioned": False, "position": -1, "quote": f"[error: {r}]"})
+        else:
+            row, toks = r
+            details.append(row)
+            aeo_llm_tokens += toks
+
+    # Step 3: Compute score from mention rate + position
+    valid = [d for d in details if d.get("position", -1) != -1 or d.get("mentioned") is not None]
+    if not valid:
+        score = 0.0
+    else:
+        # Mention rate: what fraction of queries mentioned the company (0-1)
+        mention_rate = sum(1 for d in valid if d["mentioned"]) / len(valid)
+
+        # Position score: average position score across queries where mentioned.
+        # Position 1 = 1.0, position 2 = 0.75, position 3 = 0.5, position 4 = 0.3, 5+ = 0.15
+        _pos_scores = {1: 1.0, 2: 0.75, 3: 0.5, 4: 0.3}
+        position_scores = []
+        for d in valid:
+            if d["mentioned"]:
+                pos = d.get("position", 0)
+                position_scores.append(_pos_scores.get(pos, 0.15) if pos > 0 else 0.5)
+
+        avg_position = sum(position_scores) / len(position_scores) if position_scores else 0.0
+
+        # Final score: 60% mention rate + 40% position quality, scaled to 10
+        score = round((mention_rate * 0.6 + avg_position * 0.4) * 10, 1)
+
+    model_summaries = []
+    for model, _ in aeo_model_angles:
+        model_results = [d for d in details if d.get("model") == model]
+        mentions = sum(1 for d in model_results if d["mentioned"])
+        positions = [d["position"] for d in model_results if d["mentioned"] and d["position"] > 0]
+        avg_pos = sum(positions) / len(positions) if positions else 0
+        best_quote = next((d["quote"] for d in model_results if d.get("quote") and not d["quote"].startswith("[")), "")
+        model_summaries.append({
+            "model": model,
+            "mentioned": mentions > 0,
+            "mention_rate": f"{mentions}/{len(model_results)}",
+            "avg_position": round(avg_pos, 1) if avg_pos else None,
+            "confidence": round(mentions / len(model_results), 2) if model_results else 0.0,
+            "quote": best_quote,
+        })
+
+    await queue.put({
+        "step": "aeo",
+        "status": "done",
+        "detail": f"AEO score: {score:.1f}/10 (category: {category})",
+    })
+
+    logger.info(
+        "aeo_check complete | company_name=%s | domain=%s | category=%s | score=%s | "
+        "model_summaries=%s | query_details=%s",
+        company_name,
+        domain,
+        category,
+        score,
+        json.dumps(model_summaries, ensure_ascii=False, default=str),
+        json.dumps(details, ensure_ascii=False, default=str),
+    )
+
+    return score, model_summaries, aeo_llm_tokens
+
+
+async def extract_competitors(
+    raw_results: list[dict],
+    company_name: str,
+    category: str = "general business",
+    site_excerpt: str = "",
+    entity_type: str = "commercial",
+) -> tuple[list[dict], int]:
+    """Extract structured competitor/peer information from raw Tavily search results.
+
+    Uses the appropriate prompt template based on entity_type:
+    - commercial: product competitors (SaaS, tools, platforms)
+    - institutional: peer institutions (universities, hospitals, etc.)
+
+    Args:
+        raw_results: Raw Tavily search result dicts with title, url, content fields.
+        company_name: The entity being analyzed (to exclude from results).
+        category: Category (e.g. "cashback rewards app", "public university").
+        site_excerpt: Brief description of what the entity does (from scraped content).
+        entity_type: "commercial" or "institutional" — selects prompt template.
+
+    Returns:
+        List of competitor/peer dicts: [{name, positioning, strengths, weaknesses}]
+    """
+    if not raw_results:
+        return [], 0
+
+    formatted = "\n\n".join(
+        f"Title: {r.get('title', '')}\nURL: {r.get('url', '')}\nContent: {r.get('content', '')[:500]}"
+        for r in raw_results[:8]
+    )
+
+    if entity_type == "institutional":
+        company_description = site_excerpt[:800] if site_excerpt else f"A {category}."
+    else:
+        company_description = site_excerpt[:800] if site_excerpt else f"A {category} company."
+
+    prompt_template = COMPETITOR_EXTRACTION_PROMPTS.get(
+        entity_type, COMPETITOR_EXTRACTION_PROMPTS["commercial"]
+    )
+    prompt = prompt_template.format(
+        raw_results=formatted,
+        company_name=company_name,
+        category=category,
+        company_description=company_description,
+    )
+
+    try:
+        from llm import acompletion
+        response, toks = await acompletion(
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0.2,
+        )
+        content = response.choices[0].message.content or "[]"
+
+        parsed = parse_llm_json(content, context="extract_competitors")
+        competitors: list[dict] = parsed if isinstance(parsed, list) else []
+        competitors = _exclude_subject_from_competitors(competitors, company_name)
+        logger.info(
+            "extract_competitors complete | company_name=%s | count=%s | competitors=%s",
+            company_name,
+            len(competitors),
+            json.dumps(competitors, ensure_ascii=False, default=str),
+        )
+        return competitors, toks
+
+    except (asyncio.TimeoutError, json.JSONDecodeError, Exception) as exc:
+        logger.warning("extract_competitors failed | company_name=%s | exc=%r", company_name, exc)
+        return [], 0
+
+
+async def run_research(
+    company_url: str,
+    run_id: str,
+    feedback: str | None = None,
+) -> tuple[ResearchOutput, int]:
+    """Run the full research pipeline for a company URL.
+
+    Concurrently runs Tavily search, Firecrawl scrape, and AEO check.
+    Then sequentially extracts competitors from Tavily results.
+    Publishes sub-step progress events to the run's asyncio.Queue.
+
+    External calls use extended asyncio timeouts (see per-step values in this module).
+    On timeout, returns partial results with a note rather than failing.
+
+    Args:
+        company_url: The company website URL to research.
+        run_id: Pipeline run identifier (UUID4) — used to scope the progress queue.
+        feedback: Optional user feedback from a HITL reject — appended to search queries.
+
+    Returns:
+        (ResearchOutput, total_llm_tokens) — company intelligence, press coverage, competitors, AEO scores.
+    """
+    queue = get_queue(run_id)
+    llm_tokens_total = 0
+
+    company_name = _extract_company_name(company_url)
+    domain = _extract_bare_domain(company_url)
+
+    logger.info(
+        "run_research START | run_id=%s | company_url=%s | provisional_name_from_domain=%s | domain=%s",
+        run_id,
+        company_url,
+        company_name,
+        domain,
+    )
+
+    await queue.put({"step": "research", "status": "starting", "company": company_name})
+
+    # --- Phase 1: Tavily + Firecrawl (concurrent, no AEO yet) ---
+    # AEO needs the correct category which requires page content from Firecrawl.
+    tavily_task = tavily_search(company_name, company_url, queue, feedback)
+    firecrawl_task = firecrawl_scrape(company_url, queue)
+
+    (press_results, competitor_raw), site_content = await asyncio.gather(
+        tavily_task,
+        firecrawl_task,
+        return_exceptions=False,
+    )
+
+    logger.info(
+        "run_research phase 1 done | run_id=%s | press_n=%s | competitor_raw_n=%s | "
+        "site_content_chars=%s",
+        run_id,
+        len(press_results),
+        len(competitor_raw),
+        len(site_content or ""),
+    )
+
+    # --- Phase 2: Extract name + category from content (sequential, needs Firecrawl) ---
+    old_name = company_name
+    company_name, name_toks = await _extract_company_name_from_content(site_content, company_url, company_name)
+    llm_tokens_total += name_toks
+    logger.info("run_research company_name refined | %r -> %r", old_name, company_name)
+
+    category = _infer_category_from_url(company_url)  # TLD-based fallback
+    if site_content and not site_content.startswith("[Firecrawl"):
+        try:
+            from llm import acompletion
+            cat_response, cat_toks = await acompletion(
+                messages=[{"role": "user", "content": CATEGORY_FROM_CONTENT_PROMPT.format(
+                    company_name=company_name,
+                    site_excerpt=site_content[:1500],
+                )}],
+                temperature=0.0,
+                max_tokens=30,
+            )
+            llm_tokens_total += cat_toks
+            raw_cat = (cat_response.choices[0].message.content or "").strip().strip('".')
+            if raw_cat and len(raw_cat) >= 3:
+                category = raw_cat
+        except Exception:
+            pass
+    entity_type = _classify_entity_type(category)
+    logger.info("run_research category=%s | entity_type=%s", category, entity_type)
+
+    # --- Phase 3: AEO with correct category and entity type ---
+    aeo_score, aeo_details, aeo_toks = await aeo_check(
+        company_name, domain, queue, category=category, entity_type=entity_type,
+    )
+    llm_tokens_total += aeo_toks
+
+    await queue.put({"step": "assembly", "status": "running", "detail": "Extracting competitor profiles"})
+    site_excerpt_for_competitors = site_content[:800] if site_content else ""
+    competitors, comp_toks = await extract_competitors(
+        competitor_raw, company_name, category=category,
+        site_excerpt=site_excerpt_for_competitors, entity_type=entity_type,
+    )
+    llm_tokens_total += comp_toks
+
+    # Build press coverage list — score, filter, and deduplicate.
+    # Scoring prevents false positives for generic company names (e.g. "Linear"
+    # matching "Linear Technology" or "Linear (LINA) crypto token").
+    bare_domain = _extract_bare_domain(company_url)
+    name_lower = company_name.lower()
+    domain_lower = bare_domain.lower()
+    name_stem = re.sub(_COMMON_TLDS_RE, "", bare_domain, flags=re.IGNORECASE).lower()
+
+    scored_results: list[tuple[int, dict]] = []
+    seen_paths: set[str] = set()  # deduplicate by URL path
+    for r in press_results:
+        title = r.get("title", "")
+        content = r.get("content", "")
+        url = r.get("url", "")
+        title_lower = title.lower()
+        url_lower = url.lower()
+        content_lower = content.lower()
+
+        # Skip the company's own site — we already have site content from Firecrawl
+        if domain_lower in url_lower:
+            continue
+
+        # Deduplicate: strip locale prefixes and query params, compare path
+        path = re.sub(r"^https?://[^/]+", "", url_lower).split("?")[0].rstrip("/")
+        path = re.sub(r"^/[a-z]{2}(-[a-z]{2})?/", "/", path)
+        if path in seen_paths:
+            continue
+        seen_paths.add(path)
+
+        # Score relevance — higher is better.
+        # Domain mentions are the strongest disambiguation signal (e.g. "linear.app"
+        # distinguishes Linear the product from "linear algebra" or "Linear Technology").
+        score = 0
+        # Score relevance — higher is better
+        score = 0
+        # Full domain in content or URL (strongest disambiguation signal)
+        if domain_lower in content_lower or domain_lower in url_lower:
+            score += 3
+        # Company name in title
+        if name_lower in title_lower or name_stem in title_lower:
+            score += 2
+        # Company name in content body
+        if name_lower in content_lower or name_stem in content_lower:
+            score += 1
+
+        if score >= 2:
+            scored_results.append((score, {
+                "title": title,
+                "url": url,
+                "snippet": content[:300],
+            }))
+
+    # Sort by relevance score descending, take top 10
+    scored_results.sort(key=lambda x: x[0], reverse=True)
+    press_coverage = [item for _, item in scored_results[:10]]
+
+    # If nothing relevant found, say so instead of showing garbage
+    if not press_coverage and press_results:
+        press_coverage = [{"title": "No relevant press coverage found", "url": "", "snippet": f"Tavily returned {len(press_results)} results but none mentioned {company_name}."}]
+
+    # Synthesize insights via LLM instead of mechanical copy-paste
+    await queue.put({"step": "synthesis", "status": "running", "detail": "Synthesizing strategic insights"})
+
+    site_excerpt = site_content[:3000] if site_content else "No website content available."
+    press_summary = "\n".join(
+        f"- {p['title']}: {p['snippet']}" for p in press_coverage[:5] if p.get("title")
+    ) or "No press coverage found."
+    competitor_summary = "\n".join(
+        f"- {c.get('name', '?')}: {c.get('positioning', '')} | Strengths: {', '.join(c.get('strengths', []))} | Weaknesses: {', '.join(c.get('weaknesses', []))}"
+        for c in competitors
+    ) or "No competitors identified."
+    aeo_summary = "\n".join(
+        f"- {d.get('model', '?')}: {'Mentioned' if d.get('mentioned') else 'Not mentioned'} (confidence {d.get('confidence', 0):.0%}) {d.get('quote', '')}"
+        for d in aeo_details
+    ) or "No AEO data."
+
+    synthesis_prompt = RESEARCH_SYNTHESIS_PROMPT.format(
+        company_name=company_name,
+        company_url=company_url,
+        site_excerpt=site_excerpt,
+        press_summary=press_summary,
+        competitor_summary=competitor_summary,
+        aeo_score=f"{aeo_score:.1f}",
+        aeo_summary=aeo_summary,
+    )
+
+    try:
+        from llm import acompletion
+        synth_response, synth_toks = await acompletion(
+            messages=[{"role": "user", "content": synthesis_prompt}],
+            temperature=0.4,
+        )
+        llm_tokens_total += synth_toks
+        synth_content = synth_response.choices[0].message.content or "{}"
+        synth_content = re.sub(r"```(?:json)?\n?", "", synth_content).strip().rstrip("```").strip()
+        synth_data = json.loads(synth_content)
+        summary = synth_data.get("summary", f"Research gathered for {company_name}.")
+        executive_summary = synth_data.get("executive_summary", f"{company_name}: {aeo_score:.1f}/10 AEO score.")
+    except (asyncio.TimeoutError, json.JSONDecodeError, Exception):
+        # Fallback to basic assembly if synthesis fails
+        logger.exception("run_research synthesis FAILED | run_id=%s", run_id)
+        summary = site_excerpt[:1000] if site_content else f"Research gathered for {company_name} at {company_url}."
+        executive_summary = (
+            f"{company_name} at {domain}. "
+            f"{len(press_coverage)} press items, {len(competitors)} competitors. "
+            f"AEO score: {aeo_score:.1f}/10."
+        )
+
+    await queue.put({
+        "step": "synthesis",
+        "status": "done",
+        "detail": f"Research complete — {len(press_coverage)} articles, {len(competitors)} competitors",
+    })
+
+    out = ResearchOutput(
+        company_name=company_name,
+        company_url=company_url,
+        category=category,
+        entity_type=entity_type,
+        summary=summary,
+        executive_summary=executive_summary,
+        press_coverage=press_coverage,
+        site_content=site_content,
+        competitors=competitors,
+        aeo_score=aeo_score,
+        aeo_details=aeo_details,
+    )
+    logger.info(
+        "run_research DONE | run_id=%s | llm_tokens=%s | ResearchOutput=%s",
+        run_id,
+        llm_tokens_total,
+        json.dumps(out.model_dump(), ensure_ascii=False, default=str),
+    )
+    return out, llm_tokens_total

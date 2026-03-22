@@ -1,0 +1,57 @@
+# Environment
+.env
+.env.*
+!.env.example
+!.env.demo
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.venv/
+backend/.venv/
+*.egg-info/
+dist/
+build/
+.ruff_cache/
+
+# Node
+node_modules/
+backend/node_modules/
+frontend/node_modules/
+frontend/dist/
+
+# Database & storage
+chroma_data/
+backend/chroma_data/
+mesa.db
+backend/mesa.db
+*.sqlite
+*.sqlite3
+backend/logs/
+backend/logs/*.log
+
+# Build output
+dist/
+coverage/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Tool artifacts
+.planning/
+.claude/
+.playwright-mcp/
+CLAUDE.md
+DEMO_SCRIPT.md
+
+# Test output (generated per-run, not versioned)
+*_output.json
+
+# Scratch
+notes.txt
+notes.md
+docs/
+imp/
