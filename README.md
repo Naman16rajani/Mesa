@@ -1,5 +1,8 @@
 # Mesa
 
+Winner HackHayward 
+Link: https://devpost.com/software/mesa
+
 Enter a company URL and generate a complete AI marketing pipeline.
 
 Mesa is a multi-agent marketing system that turns one company URL into:
